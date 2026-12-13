@@ -171,12 +171,44 @@ func recordTransportFailure(id string) bool {
 	}
 	st.fails++
 	if st.fails >= transportFailThreshold {
+		// Systemic-slowdown guard: when a third of the pool is already
+		// quarantined, more failures mean the whole fleet (or the host) is
+		// slow, not that this instance is individually bad. Quarantining
+		// further would shrink the pool and amplify congestion, so hold the
+		// counter at threshold and retry the decision on the next failure.
+		if quarantineCapReached() {
+			st.fails = transportFailThreshold
+			return false
+		}
 		st.openUntil = now.Add(transportCooldown)
 		st.fails = 0
 		st.windowStart = time.Time{}
 		return true
 	}
 	return false
+}
+
+// quarantineCapReached reports whether at least a third of the registered
+// instances are already transport-quarantined. Below three instances the cap
+// does not apply: a single bad instance in a tiny pool should still be
+// excluded.
+// The caller must hold transportCircuits.Lock.
+func quarantineCapReached() bool {
+	all := SnapshotInstances()
+	if len(all) < 3 {
+		return false
+	}
+	now := time.Now()
+	open := 0
+	for _, inst := range all {
+		if inst == nil {
+			continue
+		}
+		if st, ok := transportCircuits.m[inst.Id]; ok && !st.openUntil.IsZero() && now.Before(st.openUntil) {
+			open++
+		}
+	}
+	return open*3 >= len(all)
 }
 
 // recordTransportSuccess clears the rolling failure window. A business error

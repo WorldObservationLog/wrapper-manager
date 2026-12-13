@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,6 +31,13 @@ func isPlaybackPath(path string) bool {
 	return path == "/key" || path == "/m3u8"
 }
 
+// errInstanceBusy marks admission-control rejection: the instance's slot was
+// held by another request. It is a load signal, not evidence that the instance
+// is unhealthy, so it must not count toward the transport circuit.
+type instanceBusyError struct{ id string }
+
+func (e *instanceBusyError) Error() string { return "instance " + e.id + " busy" }
+
 // fetchFromLite performs a request against one lite instance and returns the
 // raw response body plus the lite business code. Nothing is written to w, so
 // callers may retry on another instance before emitting a response.
@@ -50,7 +58,7 @@ func fetchFromLite(inst *WrapperInstance, method, path string, query url.Values,
 		release = inst.releasePlaybackSlot
 	}
 	if !acquire(slotTimeout) {
-		return nil, -1, fmt.Errorf("instance %s busy", shortID(inst.Id))
+		return nil, -1, &instanceBusyError{id: shortID(inst.Id)}
 	}
 	defer release()
 
@@ -231,8 +239,14 @@ func selectAndProxyCandidates(w http.ResponseWriter, r *http.Request, path strin
 		respBody, code, ferr := fetchFromLite(inst, r.Method, path, query, body)
 		if ferr != nil {
 			log.Warnf("%s on instance %s transport error: %v", path, shortID(id), ferr)
-			if recordTransportFailure(id) {
-				log.Warnf("instance %s quarantined for %s after repeated transport failures", shortID(id), transportCooldown)
+			var busyErr *instanceBusyError
+			if !errors.As(ferr, &busyErr) {
+				// Slot contention (busy) is a load signal, not an unhealthy
+				// instance; counting it would quarantine the whole pool under
+				// high load and amplify the congestion.
+				if recordTransportFailure(id) {
+					log.Warnf("instance %s quarantined for %s after repeated transport failures", shortID(id), transportCooldown)
+				}
 			}
 			noteInstanceFailure(routeKey, id)
 			continue
